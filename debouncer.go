@@ -2,22 +2,25 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"time"
 )
 
 type Debouncer struct {
 	interval time.Duration
-	pending  map[string]Event
+	pending  map[string]Event // key is "origin:relPath"
+	guard    *SyncGuard
 	mu       sync.Mutex
 	input    chan Event
 	Output   chan []Event
 }
 
-func NewDebouncer(interval time.Duration) *Debouncer {
+func NewDebouncer(interval time.Duration, guard *SyncGuard) *Debouncer {
 	return &Debouncer{
 		interval: interval,
 		pending:  make(map[string]Event),
+		guard:    guard,
 		input:    make(chan Event, 100),
 		Output:   make(chan []Event, 10),
 	}
@@ -41,11 +44,17 @@ func (d *Debouncer) Run(ctx context.Context) {
 				d.flush()
 				return
 			}
+			// Filter out sync echoes
+			if d.guard.ShouldIgnore(event.RelPath) {
+				continue
+			}
 			d.mu.Lock()
+			// Use composite key to separate events by origin
+			key := fmt.Sprintf("%d:%s", event.Origin, event.RelPath)
 			// For removes, always overwrite. For creates/writes, keep remove if pending
-			existing, exists := d.pending[event.Path]
+			existing, exists := d.pending[key]
 			if !exists || event.Op == OpRemove || existing.Op != OpRemove {
-				d.pending[event.Path] = event
+				d.pending[key] = event
 			}
 			d.mu.Unlock()
 			timer.Reset(d.interval)

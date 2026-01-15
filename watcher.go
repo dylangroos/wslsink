@@ -17,19 +17,29 @@ const (
 	OpRemove
 )
 
+type Origin int
+
+const (
+	OriginA Origin = iota
+	OriginB
+)
+
 type Event struct {
-	Path string
-	Op   Op
+	Path    string
+	Op      Op
+	Origin  Origin // Which side this event came from
+	RelPath string // Path relative to root directory
 }
 
 type Watcher struct {
 	fsw     *fsnotify.Watcher
 	rootDir string
+	origin  Origin
 	Events  chan Event
 	Errors  chan error
 }
 
-func NewWatcher(rootDir string) (*Watcher, error) {
+func NewWatcher(rootDir string, origin Origin) (*Watcher, error) {
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
@@ -38,6 +48,7 @@ func NewWatcher(rootDir string) (*Watcher, error) {
 	w := &Watcher{
 		fsw:     fsw,
 		rootDir: rootDir,
+		origin:  origin,
 		Events:  make(chan Event, 100),
 		Errors:  make(chan error, 10),
 	}
@@ -103,7 +114,13 @@ func (w *Watcher) handleEvent(event fsnotify.Event) {
 		return
 	}
 
-	w.Events <- Event{Path: event.Name, Op: op}
+	relPath, _ := filepath.Rel(w.rootDir, event.Name)
+	w.Events <- Event{
+		Path:    event.Name,
+		Op:      op,
+		Origin:  w.origin,
+		RelPath: relPath,
+	}
 }
 
 func (w *Watcher) Close() error {

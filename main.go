@@ -7,64 +7,60 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"time"
 )
 
 func main() {
-	srcDir := flag.String("src", "", "Source directory in WSL (required)")
-	dstDir := flag.String("dst", "", "Destination directory on Windows mount (required)")
+	srcDir := flag.String("src", "", "First directory to sync (required)")
+	dstDir := flag.String("dst", "", "Second directory to sync (required)")
 	debounceMs := flag.Int("debounce", 100, "Debounce interval in milliseconds")
+	guardTTLMs := flag.Int("guard-ttl", 500, "Loop prevention TTL in milliseconds")
 	verbose := flag.Bool("v", false, "Verbose output")
 	dryRun := flag.Bool("dry-run", false, "Show what would be synced without syncing")
 	initialOnly := flag.Bool("initial", false, "Run initial sync only, then exit")
 	flag.Parse()
 
 	if *srcDir == "" || *dstDir == "" {
-		fmt.Fprintln(os.Stderr, "Usage: wslsink -src <source> -dst <destination>")
+		fmt.Fprintln(os.Stderr, "Usage: wslsink -src <dir-a> -dst <dir-b>")
 		fmt.Fprintln(os.Stderr, "\nRequired flags:")
-		fmt.Fprintln(os.Stderr, "  -src    Source directory in WSL")
-		fmt.Fprintln(os.Stderr, "  -dst    Destination directory (typically under /mnt/c/...)")
+		fmt.Fprintln(os.Stderr, "  -src    First directory to sync")
+		fmt.Fprintln(os.Stderr, "  -dst    Second directory to sync")
 		fmt.Fprintln(os.Stderr, "\nOptional flags:")
-		fmt.Fprintln(os.Stderr, "  -debounce  Debounce interval in ms (default: 100)")
-		fmt.Fprintln(os.Stderr, "  -v         Verbose output")
-		fmt.Fprintln(os.Stderr, "  -dry-run   Show what would happen without syncing")
-		fmt.Fprintln(os.Stderr, "  -initial   Run initial sync only, no watching")
+		fmt.Fprintln(os.Stderr, "  -debounce   Debounce interval in ms (default: 100)")
+		fmt.Fprintln(os.Stderr, "  -guard-ttl  Loop prevention TTL in ms (default: 500)")
+		fmt.Fprintln(os.Stderr, "  -v          Verbose output")
+		fmt.Fprintln(os.Stderr, "  -dry-run    Show what would happen without syncing")
+		fmt.Fprintln(os.Stderr, "  -initial    Run initial sync only, no watching")
 		os.Exit(1)
 	}
 
 	// Resolve to absolute paths
-	srcAbs, err := filepath.Abs(*srcDir)
+	dirA, err := filepath.Abs(*srcDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error resolving source path: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error resolving path: %v\n", err)
 		os.Exit(1)
 	}
-	dstAbs, err := filepath.Abs(*dstDir)
+	dirB, err := filepath.Abs(*dstDir)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error resolving destination path: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Error resolving path: %v\n", err)
 		os.Exit(1)
 	}
 
-	// Validate source exists
-	srcInfo, err := os.Stat(srcAbs)
+	// Validate both directories exist
+	infoA, err := os.Stat(dirA)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Source directory error: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Directory A error: %v\n", err)
 		os.Exit(1)
 	}
-	if !srcInfo.IsDir() {
-		fmt.Fprintln(os.Stderr, "Source must be a directory")
+	if !infoA.IsDir() {
+		fmt.Fprintln(os.Stderr, "First path must be a directory")
 		os.Exit(1)
 	}
 
-	// Validate destination is under /mnt/
-	if !strings.HasPrefix(dstAbs, "/mnt/") {
-		fmt.Fprintln(os.Stderr, "Warning: Destination is not under /mnt/ - this may not be a Windows path")
-	}
-
-	// Create destination if needed
-	if err := os.MkdirAll(dstAbs, 0755); err != nil {
-		fmt.Fprintf(os.Stderr, "Cannot create destination: %v\n", err)
+	// Create directory B if needed
+	if err := os.MkdirAll(dirB, 0755); err != nil {
+		fmt.Fprintf(os.Stderr, "Cannot create directory B: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -72,16 +68,19 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	// Create components
-	syncer := NewSyncer(srcAbs, dstAbs, *verbose, *dryRun)
+	// Create SyncGuard for loop prevention
+	guard := NewSyncGuard(time.Duration(*guardTTLMs) * time.Millisecond)
 
-	// Initial sync
-	fmt.Printf("Syncing: %s -> %s\n", srcAbs, dstAbs)
+	// Create BiSyncer
+	syncer := NewBiSyncer(dirA, dirB, guard, *verbose, *dryRun)
+
+	// Initial bidirectional sync
+	fmt.Printf("Syncing: %s <-> %s\n", dirA, dirB)
 	if *dryRun {
 		fmt.Println("(dry-run mode)")
 	}
 
-	fmt.Println("Running initial sync...")
+	fmt.Println("Running initial bidirectional sync...")
 	if err := syncer.FullSync(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "Initial sync failed: %v\n", err)
 		os.Exit(1)
@@ -92,28 +91,55 @@ func main() {
 		return
 	}
 
-	// Create watcher
-	watcher, err := NewWatcher(srcAbs)
+	// Create two watchers
+	watcherA, err := NewWatcher(dirA, OriginA)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Failed to create watcher: %v\n", err)
+		fmt.Fprintf(os.Stderr, "Failed to create watcher for dir A: %v\n", err)
 		os.Exit(1)
 	}
-	defer watcher.Close()
+	defer watcherA.Close()
 
-	// Create debouncer
-	debouncer := NewDebouncer(time.Duration(*debounceMs) * time.Millisecond)
+	watcherB, err := NewWatcher(dirB, OriginB)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Failed to create watcher for dir B: %v\n", err)
+		os.Exit(1)
+	}
+	defer watcherB.Close()
+
+	// Create debouncer with guard
+	debouncer := NewDebouncer(time.Duration(*debounceMs)*time.Millisecond, guard)
 
 	// Start components
-	go watcher.Run(ctx)
+	go watcherA.Run(ctx)
+	go watcherB.Run(ctx)
 	go debouncer.Run(ctx)
 
-	// Forward watcher events to debouncer
+	// Periodic guard cleanup
+	go func() {
+		ticker := time.NewTicker(10 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				guard.Cleanup()
+			}
+		}
+	}()
+
+	// Merge both watchers' events into debouncer
 	go func() {
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case event, ok := <-watcher.Events:
+			case event, ok := <-watcherA.Events:
+				if !ok {
+					return
+				}
+				debouncer.Input() <- event
+			case event, ok := <-watcherB.Events:
 				if !ok {
 					return
 				}
@@ -122,7 +148,7 @@ func main() {
 		}
 	}()
 
-	fmt.Println("Watching for changes... (Ctrl+C to stop)")
+	fmt.Println("Watching both directories for changes... (Ctrl+C to stop)")
 
 	// Main loop
 	for {
@@ -141,8 +167,10 @@ func main() {
 				}
 			}
 
-		case err := <-watcher.Errors:
-			fmt.Fprintf(os.Stderr, "Watcher error: %v\n", err)
+		case err := <-watcherA.Errors:
+			fmt.Fprintf(os.Stderr, "Watcher A error: %v\n", err)
+		case err := <-watcherB.Errors:
+			fmt.Fprintf(os.Stderr, "Watcher B error: %v\n", err)
 		}
 	}
 }
